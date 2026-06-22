@@ -1,0 +1,7 @@
+(* sml-dns-resolve: public library basis. Re-exports the vendored sml-dns and
+   sml-lru plus the resolver sources, so a consumer gets the DnsResolve
+   structure (and the underlying Dns and LRU structures). *)
+
+$(SML_LIB)/basis/basis.mlb
+
+sources.mlb

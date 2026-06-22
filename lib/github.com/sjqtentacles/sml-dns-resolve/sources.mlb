@@ -1,0 +1,10 @@
+(* Source files for sml-dns-resolve, in dependency order. Vendors sml-dns
+   (wire codec) and sml-lru (TTL-aware LRU cache). *)
+
+$(SML_LIB)/basis/basis.mlb
+
+../sml-dns/sources.mlb
+../sml-lru/lib/github.com/sjqtentacles/sml-lru/sources.mlb
+
+dnsresolve.sig
+dnsresolve.sml

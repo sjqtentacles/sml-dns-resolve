@@ -1,0 +1,6 @@
+(* MLB for the vendored sml-dns library. *)
+
+$(SML_LIB)/basis/basis.mlb
+
+dns.sig
+dns.sml
