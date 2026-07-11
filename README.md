@@ -64,6 +64,24 @@ val () =
 val cached = DnsResolve.lookup cache' 100 ("example.com", DnsResolve.typeA)
 ```
 
+## Example
+
+`make example` builds and runs [`examples/demo.sml`](examples/demo.sml), which
+resolves hand-built `Dns.message` responses through a TTL-aware cache,
+following a CNAME chain and hitting NXDOMAIN, all off a logical clock (output
+is byte-identical under MLton and Poly/ML):
+
+```
+DNS resolve demo
+resolve example.com/A at t=0  -> Ok [example.com A 93.184.216.34 (ttl 300)]
+cache size after store        = 1
+lookup at t=5  (within ttl=10) -> example.com A 93.184.216.34 (ttl 300)
+lookup at t=20 (past ttl=10)   -> NONE
+resolve www.example.com/A (via CNAME) -> Ok [example.com A 93.184.216.34 (ttl 300)]
+resolve nonexistent.example/A          -> Err NxDomain
+final cache size                       = 2
+```
+
 ## Dependencies
 
 - [`sml-dns`](https://github.com/sjqtentacles/sml-dns) — RFC 1035 wire codec
