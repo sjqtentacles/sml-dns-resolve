@@ -218,8 +218,15 @@ struct
     Lru.makeTtl { capacity = capacity, policy = Lru.LRU, ttl = ttl,
                   eq = (fn (a, b) => a = b) }
 
+  (* sml-lru raises Domain for a negative capacity or ttl; here both mean a cache
+     that stores nothing, which is one of capacity 0. *)
   fun makeCache { capacity, ttl } =
-    Cache { capacity = capacity, ttl = ttl, inner = emptyInner (capacity, ttl) }
+    let
+      val capacity = if ttl < 0 then 0 else Int.max (0, capacity)
+      val ttl = Int.max (0, ttl)
+    in
+      Cache { capacity = capacity, ttl = ttl, inner = emptyInner (capacity, ttl) }
+    end
 
   (* The live entry for a key, its age, and the cache with it marked as used. *)
   fun find (Cache { capacity, ttl, inner }) now (name, qtype) =
@@ -249,7 +256,7 @@ struct
       (find cache now key)
 
   (* Store an answer given as decoded records and as typed ones, where `ttls` are
-     those of the first and of the CNAMEs that led to them. sml-lru would keep the newest entry even at capacity 0. *)
+     those of the first and of the CNAMEs that led to them. *)
   fun storeWith (ttls, records, rrs) (cache as Cache { capacity, ttl, inner }) now (name, qtype) =
     if capacity < 1 then cache
     else

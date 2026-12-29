@@ -108,7 +108,7 @@ sig
 
   (* Create a fresh TTL-aware LRU cache with the given capacity. `ttl` is in
      logical ticks, the unit record TTLs are taken in too. A capacity below 1
-     disables caching: `store` then has no effect. *)
+     or a negative `ttl` disables caching: `store` then has no effect. *)
   val makeCache : { capacity : int, ttl : int } -> cache
 
   (* Look up a (name, qtype) at logical time `now`. Returns NONE if absent or

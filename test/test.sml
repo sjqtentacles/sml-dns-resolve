@@ -219,6 +219,13 @@ struct
 
       val () = checkInt "capacity 0 stores nothing" (0, D.size (put ("a.com", 0, cacheOf 0)))
       val () = checkInt "capacity ~1 stores nothing" (0, D.size (put ("a.com", 0, cacheOf ~1)))
+      val none = D.makeCache { capacity = 10, ttl = ~1 }
+      val () = checkInt "negative ttl stores nothing" (0, D.size (put ("a.com", 0, none)))
+      val () = check "negative ttl finds nothing" (not (has (put ("a.com", 0, none)) 0 "a.com"))
+      val () = checkInt "cache that stores nothing: expire" (0, #2 (D.expire none 5))
+      val zero = put ("a.com", 3, D.makeCache { capacity = 10, ttl = 0 })
+      val () = check "ttl 0 lasts for its own tick"
+        (has zero 3 "a.com" andalso not (has zero 4 "a.com"))
       val () = checkInt "capacity 1 stores one"
         (1, D.size (put ("b.com", 1, put ("a.com", 0, cacheOf 1))))
     in
