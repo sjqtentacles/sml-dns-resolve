@@ -10,8 +10,9 @@
         returns `A -> CNAME -> CNAME -> A` yields the terminal address.
      3. `DnsCache`    -- a TTL-aware in-memory cache with LRU eviction, built
         on the vendored `sml-lru` `makeTtl`/`putAt`/`getAt` logical-clock
-        primitives. Entries expire `ttl` ticks after their last write; the
-        cache holds at most `capacity` entries, evicting least-recently-used.
+        primitives. Entries expire after their smallest record TTL, or `ttl`
+        ticks after their last write if that is sooner; the cache holds at most
+        `capacity` entries, evicting least-recently-used.
      4. `DnsResolver` -- a pure iterative stub: `resolve` takes a cache, a
         logical clock value, and a question, and returns the updated cache
         plus a typed answer or an error. It follows CNAME chains up to depth 8
@@ -52,7 +53,9 @@ sig
   (* ---- Typed answers ---- *)
 
   (* A typed resource record extracted from a decoded DNS response. The
-     constructor mirrors the relevant subset of `Dns.rdata`. *)
+     constructor mirrors the relevant subset of `Dns.rdata`; a record of any
+     other type is an `OtherRec` with its `Dns.rdata` as decoded. A `ttl` with
+     the top bit set on the wire reads as 0 (RFC 2181 section 8). *)
   datatype rr =
       ARec    of { name : string, ttl : int, address : int * int * int * int }
     | AAAARec of { name : string, ttl : int, address : int list }
@@ -60,9 +63,12 @@ sig
     | MXRec   of { name : string, ttl : int, pref : int, exchange : string }
     | TXTRec  of { name : string, ttl : int, text : string list }
     | NSRec   of { name : string, ttl : int, ns : string }
+    | PtrRec  of { name : string, ttl : int, target : string }
+    | OtherRec of { name : string, ttl : int, rdata : Dns.rdata }
 
-  (* Extract typed records of the requested type from a decoded response,
-     following CNAME chains. For an A query whose answer section contains
+  (* Extract typed records from a decoded response, following CNAME chains. The
+     name, type and class wanted are those of the message's own question, which
+     this function does not check: use `resolve` for a response from the network. For an A query whose answer section contains
      CNAMEs pointing to a terminal A, the returned list contains the terminal
      A record(s); intermediate CNAMEs are not included. `maxDepth` caps CNAME
      chain length (8 is the RFC-reasonable bound); deeper chains return the
@@ -76,6 +82,7 @@ sig
     | ServFail        (* rcode 2: server failure                  *)
     | Truncated       (* TC bit set: response truncated, retry TCP*)
     | Refused         (* rcode 5: query refused                   *)
+    | Mismatch        (* not a response to the question asked      *)
     | Other of int    (* any other non-zero rcode                  *)
 
   datatype 'a result = Ok of 'a | Err of resolveError
@@ -83,17 +90,25 @@ sig
   (* ---- Cache ---- *)
 
   (* The cache is parameterized by a logical clock. A cache entry stores the
-     typed answer for a (name, qtype) pair and expires `ttl` ticks after its
-     last write. `capacity` bounds the number of entries (LRU eviction). *)
+     typed answer for a (name, qtype) pair in class IN and expires after the
+     smallest TTL among its records, or `ttl` ticks after its last write if that
+     is sooner. `capacity` bounds the number of entries (LRU eviction). Names
+     are compared without regard to case or a trailing dot. *)
   type cache
 
   (* Create a fresh TTL-aware LRU cache with the given capacity. `ttl` is in
-     logical ticks. *)
+     logical ticks, the unit record TTLs are taken in too. A capacity below 1
+     disables caching: `store` then has no effect. *)
   val makeCache : { capacity : int, ttl : int } -> cache
 
   (* Look up a (name, qtype) at logical time `now`. Returns NONE if absent or
-     expired. *)
+     expired. Each record's `ttl` is what is left of it at `now`. This does not
+     count as a use of the entry for LRU eviction; `fetch` does. *)
   val lookup : cache -> int -> string * int -> rr list option
+
+  (* `lookup`, also returning the cache with the entry found marked as the most
+     recently used. *)
+  val fetch : cache -> int -> string * int -> rr list option * cache
 
   (* Store a typed answer for (name, qtype) at logical time `now`, returning
      the updated cache. *)
@@ -114,10 +129,13 @@ sig
 
   (* Pure resolution step: given a cache, the current logical time, a
      question, and the decoded response message for that question, update the
-     cache with the answer and return the typed result. If the response's TC
+     cache with the answer and return the typed result. A message that is not a
+     response (QR clear), or whose question is not the one given, returns
+     `Err Mismatch`; the message ID is for the caller to check. If the TC
      bit is set, returns `Err Truncated` (caller should retry over TCP). If
      rcode is non-zero, returns the appropriate `Err`. Otherwise extracts the
-     typed records (following CNAMEs) and stores them in the cache before
-     returning `Ok`. *)
+     typed records (following CNAMEs) and stores them in the cache (class IN
+     only) before returning `Ok`. The TTLs of the CNAMEs followed also limit how
+     long the answer is cached. *)
   val resolve : cache -> int -> question -> Dns.message -> cache * rr list result
 end

@@ -25,6 +25,214 @@ struct
       Dns.encode msg
     end
 
+  structure D = DnsResolve
+
+  fun aRR (name, class, ttl) : Dns.rr =
+    { name = name, class = class, ttl = ttl, rdata = Dns.A (192, 0, 2, 1) }
+  fun cnameRR (name, ttl, target) : Dns.rr =
+    { name = name, class = 1, ttl = ttl, rdata = Dns.CNAME target }
+
+  (* A decoded response, with the header fields that matter here. *)
+  fun response { qr, tc, rcode, questions, answers } : Dns.message =
+    { header =
+        { id = 1, qr = qr, opcode = 0, aa = false, tc = tc,
+          rd = true, ra = true, z = 0, rcode = rcode },
+      questions = questions, answers = answers,
+      authority = [], additional = [] }
+  fun okResponse (question, answers) =
+    response { qr = true, tc = false, rcode = 0,
+               questions = [question], answers = answers }
+
+  fun cacheOf capacity = D.makeCache { capacity = capacity, ttl = 1000 }
+  fun aRec (name, ttl) = [D.ARec { name = name, ttl = ttl, address = (192, 0, 2, 1) }]
+  fun has cache now name = Option.isSome (D.lookup cache now (name, D.typeA))
+  fun isMismatch (_, D.Err D.Mismatch) = true
+    | isMismatch _ = false
+
+  fun runMatching () =
+    let
+      val () = section "response matches the question"
+
+      val bank = D.aQuestion "bank.example"
+      fun ask msg = D.resolve (cacheOf 10) 0 bank msg
+      val good = [aRR ("bank.example", 1, 0w60)]
+
+      val evil = ask (okResponse (D.aQuestion "evil.example",
+                                  [aRR ("evil.example", 1, 0w60)]))
+      val () = check "other name -> Err Mismatch" (isMismatch evil)
+      val () = checkInt "other name is not cached" (0, D.size (#1 evil))
+      val () = check "other type -> Err Mismatch"
+        (isMismatch (ask (okResponse (D.aaaaQuestion "bank.example", good))))
+      val () = check "other class -> Err Mismatch"
+        (isMismatch (ask (okResponse
+          ({ qname = "bank.example", qtype = 1, qclass = 3 }, good))))
+      val () = check "query (QR clear) -> Err Mismatch"
+        (isMismatch (ask (response { qr = false, tc = false, rcode = 0,
+                                     questions = [bank], answers = good })))
+      val () = check "no question -> Err Mismatch"
+        (isMismatch (ask (response { qr = true, tc = false, rcode = 0,
+                                     questions = [], answers = good })))
+      val () = check "two questions -> Err Mismatch"
+        (isMismatch (ask (response { qr = true, tc = false, rcode = 0,
+                                     questions = [bank, bank], answers = good })))
+      val () = check "NXDOMAIN for another name -> Err Mismatch"
+        (isMismatch (ask (response { qr = true, tc = false, rcode = 3,
+                                     questions = [D.aQuestion "evil.example"],
+                                     answers = [] })))
+      val () = check "FORMERR without a question -> Err (Other 1)"
+        (case ask (response { qr = true, tc = false, rcode = 1,
+                              questions = [], answers = [] }) of
+             (_, D.Err (D.Other 1)) => true
+           | _ => false)
+      val () = check "name matches in any case"
+        (case ask (okResponse (D.aQuestion "BANK.example", good)) of
+             (_, D.Ok [_]) => true
+           | _ => false)
+      val () = check "answer of another class is ignored"
+        (case ask (okResponse (bank, [aRR ("bank.example", 3, 0w60)])) of
+             (_, D.Ok []) => true
+           | _ => false)
+      val chaos = { qname = "bank.example", qtype = 1, qclass = 3 }
+      val () = check "class CH answer is returned but not cached as IN"
+        (case D.resolve (cacheOf 10) 0 chaos
+                (okResponse (chaos, [aRR ("bank.example", 3, 0w60)])) of
+             (c, D.Ok [_]) => D.size c = 0
+           | _ => false)
+
+      val () = section "trailing dot"
+      val abs = D.aQuestion "example.com."
+      val msg = Dns.decode (Dns.encode
+                  (okResponse (abs, [aRR ("example.com", 1, 0w60)])))
+      val (c, _) = D.resolve (cacheOf 10) 0 abs msg
+      val () = check "stored absolute, found relative" (has c 1 "example.com")
+      val () = check "stored absolute, found absolute" (has c 1 "Example.com.")
+      val c = D.store (cacheOf 10) 0 ("a\\.", D.typeA) (aRec ("a\\.", 60))
+      val () = check "escaped final dot is part of the label"
+        (has c 1 "a\\." andalso has c 1 "a\\.." andalso not (has c 1 "a\\"))
+    in
+      ()
+    end
+
+  fun runRecordTtl () =
+    let
+      val () = section "record TTL"
+
+      fun ttlAt cache now name =
+        case D.lookup cache now (name, D.typeA) of
+            SOME [D.ARec { ttl, ... }] => ttl
+          | _ => ~1
+      val c = D.store (cacheOf 10) 100 ("x.com", D.typeA) (aRec ("x.com", 5))
+      val () = checkInt "full TTL when stored" (5, ttlAt c 100 "x.com")
+      val () = checkInt "TTL counts down" (2, ttlAt c 103 "x.com")
+      val () = check "present at its TTL" (has c 105 "x.com")
+      val () = check "gone after its TTL" (not (has c 106 "x.com"))
+      val c = D.store (cacheOf 10) 0 ("x.com", D.typeA)
+                (aRec ("x.com", 50) @ aRec ("x.com", 7))
+      val () = check "smallest TTL of the set decides"
+        (has c 7 "x.com" andalso not (has c 8 "x.com"))
+      val c = D.store (D.makeCache { capacity = 10, ttl = 10 }) 0
+                ("x.com", D.typeA) (aRec ("x.com", 50))
+      val () = check "cache ttl is still the upper bound"
+        (has c 10 "x.com" andalso not (has c 11 "x.com"))
+
+      val www = D.aQuestion "www.x.com"
+      val chain = [cnameRR ("www.x.com", 0w5, "x.com"), aRR ("x.com", 1, 0w300)]
+      val (c, _) = D.resolve (cacheOf 10) 0 www (okResponse (www, chain))
+      val () = check "TTL of a followed CNAME counts"
+        (has c 5 "www.x.com" andalso not (has c 6 "www.x.com"))
+
+      fun wireTtl w =
+        case D.extract (okResponse (www, [aRR ("www.x.com", 1, w)])) 8 of
+            [D.ARec { ttl, ... }] => ttl
+          | _ => ~1
+      val () = checkInt "largest TTL" (2147483647, wireTtl 0wx7FFFFFFF)
+      val () = checkInt "top bit set reads as 0" (0, wireTtl 0wx80000000)
+      val () = checkInt "all bits set reads as 0" (0, wireTtl 0wxFFFFFFFF)
+      val c = D.store (D.makeCache { capacity = 10, ttl = 2147483647 }) 0
+                ("x.com", D.typeA) (aRec ("x.com", 2147483647))
+      val () = check "largest TTLs do not overflow" (has c 2147483647 "x.com")
+    in
+      ()
+    end
+
+  fun runCache () =
+    let
+      val () = section "cache reads, expiry and capacity"
+
+      fun put (name, now, c) = D.store c now (name, D.typeA) (aRec (name, 500))
+      val c = put ("b.com", 2, put ("a.com", 1, cacheOf 2))
+      val (hit, c') = D.fetch c 3 ("a.com", D.typeA)
+      val () = check "fetch finds what lookup finds"
+        (hit = D.lookup c 3 ("a.com", D.typeA) andalso Option.isSome hit)
+      val c'' = put ("c.com", 4, c')
+      val () = check "fetched entry survives eviction" (has c'' 5 "a.com")
+      val () = check "entry not fetched is evicted" (not (has c'' 5 "b.com"))
+      val () = check "fetch of a missing name"
+        (not (Option.isSome (#1 (D.fetch c 3 ("z.com", D.typeA)))))
+
+      val c = D.makeCache { capacity = 10, ttl = 10 }
+      val c = D.store c 0 ("old.com", D.typeA) (aRec ("old.com", 500))
+      val c = D.store c 5 ("short.com", D.typeA) (aRec ("short.com", 2))
+      val c = D.store c 5 ("none.com", D.typeA) []
+      val (c0, n0) = D.expire c 7
+      val () = checkInt "nothing expired: count" (0, n0)
+      val () = checkInt "nothing expired: size" (3, D.size c0)
+      val (c1, n1) = D.expire c 11
+      val () = checkInt "expire counts both kinds" (2, n1)
+      val () = checkInt "expire drops them" (1, D.size c1)
+      val () = check "expire keeps the live entry" (has c1 15 "none.com")
+      val () = check "kept entry still expires on time" (not (has c1 16 "none.com"))
+      val (c2, n2) = D.expire c 100
+      val () = checkInt "all expired: count" (3, n2)
+      val () = checkInt "all expired: size" (0, D.size c2)
+
+      (* expire must keep the recency order: a.com was used last *)
+      val c = put ("b.com", 2, put ("a.com", 1, cacheOf 2))
+      val (_, c) = D.fetch c 3 ("a.com", D.typeA)
+      val c = put ("c.com", 5, #1 (D.expire c 4))
+      val () = check "expire keeps recency order"
+        (has c 6 "a.com" andalso not (has c 6 "b.com"))
+
+      val () = checkInt "capacity 0 stores nothing" (0, D.size (put ("a.com", 0, cacheOf 0)))
+      val () = checkInt "capacity ~1 stores nothing" (0, D.size (put ("a.com", 0, cacheOf ~1)))
+      val () = checkInt "capacity 1 stores one"
+        (1, D.size (put ("b.com", 1, put ("a.com", 0, cacheOf 1))))
+    in
+      ()
+    end
+
+  fun runOtherTypes () =
+    let
+      val () = section "PTR and other record types"
+
+      val ptr = D.ptrQuestion "4.3.2.1.in-addr.arpa"
+      fun ptrWith data =
+        D.extract
+          (okResponse (ptr,
+            [ { name = #qname ptr, class = 1, ttl = 0w60,
+                rdata = Dns.UNKNOWN { rtype = 12, data = data } } ])) 8
+      val name = Dns.encodeName "host.example"
+      val () = check "PTR answer"
+        (ptrWith name
+         = [D.PtrRec { name = "4.3.2.1.in-addr.arpa", ttl = 60, target = "host.example" }])
+      fun isRaw [D.OtherRec { rdata = Dns.UNKNOWN { rtype = 12, ... }, ... }] = true
+        | isRaw _ = false
+      val () = check "PTR RDATA that is not a name is kept raw"
+        (isRaw (ptrWith (Word8Vector.fromList [0w9, 0w65])))
+      val () = check "PTR RDATA with bytes after the name is kept raw"
+        (isRaw (ptrWith (Word8Vector.concat [name, name])))
+
+      val soa = Dns.SOA { mname = "ns.x.com", rname = "admin.x.com", serial = 0w1,
+                          refresh = 0w2, retry = 0w3, expire = 0w4, minimum = 0w5 }
+      val soaQ = { qname = "x.com", qtype = 6, qclass = 1 }
+      val () = check "SOA answer is not dropped"
+        (D.extract (okResponse (soaQ,
+           [{ name = "x.com", class = 1, ttl = 0w60, rdata = soa }])) 8
+         = [D.OtherRec { name = "x.com", ttl = 60, rdata = soa }])
+    in
+      ()
+    end
+
   fun run () =
     let
       val () = section "question builders"
@@ -220,6 +428,6 @@ struct
       val txtAnswer = DnsResolve.extract txtDecoded DnsResolve.maxCnameDepth
       val () = checkInt "TXT answer count" (1, List.length txtAnswer)
     in
-      ()
+      runMatching (); runRecordTtl (); runCache (); runOtherTypes ()
     end
 end

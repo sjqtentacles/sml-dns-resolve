@@ -13,16 +13,19 @@ Part of the `sjqtentacles` monorepo of SML libraries.
 - `DnsQuestion` — convenience builders for A/AAAA/MX/TXT/PTR queries.
 - `DnsAnswer` (via `extract`) — typed answer extraction from a decoded DNS
   response, with CNAME chain following up to depth 8.
-- `DnsCache` — TTL-aware in-memory cache with LRU eviction, built on
+- `DnsCache` — TTL-aware in-memory cache with LRU eviction. An answer expires
+  after its smallest record TTL, or the cache's own `ttl` if that is sooner.
+  `lookup` only reads; `fetch` also marks the entry as used. Built on
   `sml-lru`'s logical-clock `makeTtl`/`getAt`/`putAt` primitives.
 - `DnsResolver` — pure iterative stub: `resolve : cache -> int -> question ->
   Dns.message -> cache * rr list result`. Propagates NXDOMAIN, SERVFAIL,
-  Refused, and Truncated (TC bit) as typed errors.
+  Refused, and Truncated (TC bit) as typed errors, and answers `Err Mismatch`
+  to a message that is not a response to the question asked.
 
 ## Status
 
 Working — cache TTL expiry, LRU eviction, CNAME chains, NXDOMAIN/SERVFAIL, TC
-flag, and MX/TXT extraction are covered by the test suite.
+flag, question matching and MX/TXT/PTR extraction are covered by the test suite.
 
 ## Portability
 
@@ -45,7 +48,7 @@ make clean
 (* Build a question. *)
 val q = DnsResolve.aQuestion "example.com"
 
-(* Create a TTL-aware cache (capacity 1000, ttl 300 ticks). *)
+(* Create a TTL-aware cache (capacity 1000, ttl at most 300 ticks). *)
 val cache = DnsResolve.makeCache { capacity = 1000, ttl = 300 }
 
 (* After sending the query and decoding the response: *)
@@ -75,7 +78,7 @@ is byte-identical under MLton and Poly/ML):
 DNS resolve demo
 resolve example.com/A at t=0  -> Ok [example.com A 93.184.216.34 (ttl 300)]
 cache size after store        = 1
-lookup at t=5  (within ttl=10) -> example.com A 93.184.216.34 (ttl 300)
+lookup at t=5  (within ttl=10) -> example.com A 93.184.216.34 (ttl 295)
 lookup at t=20 (past ttl=10)   -> NONE
 resolve www.example.com/A (via CNAME) -> Ok [example.com A 93.184.216.34 (ttl 300)]
 resolve nonexistent.example/A          -> Err NxDomain
