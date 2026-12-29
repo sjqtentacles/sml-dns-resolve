@@ -46,7 +46,7 @@ struct
   fun cacheOf capacity = D.makeCache { capacity = capacity, ttl = 1000 }
   fun aRec (name, ttl) = [D.ARec { name = name, ttl = ttl, address = (192, 0, 2, 1) }]
   fun has cache now name = Option.isSome (D.lookup cache now (name, D.typeA))
-  fun isMismatch (_, D.Err D.Mismatch) = true
+  fun isMismatch (_, D.Err e) = e = D.mismatch
     | isMismatch _ = false
 
   fun runMatching () =
@@ -99,7 +99,31 @@ struct
              (c, D.Ok [_]) => D.size c = 0
            | _ => false)
 
-      val () = section "trailing dot"
+      val any = { qname = "bank.example", qtype = 1, qclass = 255 }
+      val () = check "class ANY accepts an IN answer"
+        (case D.resolve (cacheOf 10) 0 any (okResponse (any, good)) of
+             (_, D.Ok [_]) => true
+           | _ => false)
+
+      val () = section "spellings of a name"
+      (* asked and answered as the name reads after a trip over the wire *)
+      fun viaWire name =
+        let
+          val question = D.aQuestion name
+          val msg = Dns.decode (Dns.encode (okResponse (question, [aRR (name, 1, 0w60)])))
+        in
+          case D.resolve (cacheOf 10) 0 question msg of
+              (c, D.Ok [_]) => has c 1 name andalso has c 1 (#qname (hd (#questions msg)))
+            | _ => false
+        end
+      val () = check "escaped dot as \\\\046" (viaWire "a\\046b.example")
+      val () = check "escaped letter" (viaWire "\\119ww.example")
+      val () = check "escaped bytes" (viaWire "caf\\195\\169.example")
+      val () = check "an escaped dot is not a separator"
+        (not (has (D.store (cacheOf 10) 0 ("a\\.b", D.typeA) (aRec ("a\\.b", 60))) 1 "a.b"))
+      val () = check "a name with no wire form is its own key"
+        (let val c = D.store (cacheOf 10) 0 ("a..b", D.typeA) (aRec ("a..b", 60))
+         in has c 1 "A..b" andalso not (has c 1 "a.b") end)
       val abs = D.aQuestion "example.com."
       val msg = Dns.decode (Dns.encode
                   (okResponse (abs, [aRR ("example.com", 1, 0w60)])))
@@ -207,28 +231,44 @@ struct
 
       val ptr = D.ptrQuestion "4.3.2.1.in-addr.arpa"
       fun ptrWith data =
-        D.extract
+        D.records
           (okResponse (ptr,
             [ { name = #qname ptr, class = 1, ttl = 0w60,
                 rdata = Dns.UNKNOWN { rtype = 12, data = data } } ])) 8
       val name = Dns.encodeName "host.example"
       val () = check "PTR answer"
-        (ptrWith name
-         = [D.PtrRec { name = "4.3.2.1.in-addr.arpa", ttl = 60, target = "host.example" }])
-      fun isRaw [D.OtherRec { rdata = Dns.UNKNOWN { rtype = 12, ... }, ... }] = true
-        | isRaw _ = false
-      val () = check "PTR RDATA that is not a name is kept raw"
-        (isRaw (ptrWith (Word8Vector.fromList [0w9, 0w65])))
-      val () = check "PTR RDATA with bytes after the name is kept raw"
-        (isRaw (ptrWith (Word8Vector.concat [name, name])))
+        (List.map D.ptrTarget (ptrWith name) = [SOME "host.example"])
+      val () = check "PTR RDATA that is not a name"
+        (List.map D.ptrTarget (ptrWith (Word8Vector.fromList [0w9, 0w65])) = [NONE])
+      val () = check "PTR RDATA with bytes after the name"
+        (List.map D.ptrTarget (ptrWith (Word8Vector.concat [name, name])) = [NONE])
+      val () = check "an A record has no PTR target"
+        (D.ptrTarget (aRR ("x.com", 1, 0w60)) = NONE)
+
+      val (c, res) = D.resolve (cacheOf 10) 0 ptr
+        (okResponse (ptr,
+          [ { name = #qname ptr, class = 1, ttl = 0w60,
+              rdata = Dns.UNKNOWN { rtype = 12, data = name } } ]))
+      val () = check "PTR answer leaves no typed record"
+        (case res of D.Ok [] => true | _ => false)
+      fun cached now =
+        Option.map (List.map (fn r => (D.ptrTarget r, #ttl r)))
+          (D.lookupRecords c now (#qname ptr, D.typePTR))
+      val () = check "PTR answer is cached, with the TTL left"
+        (cached 20 = SOME [(SOME "host.example", 0w40)])
+      val () = check "PTR answer expires after its TTL"
+        (cached 60 = SOME [(SOME "host.example", 0w0)] andalso cached 61 = NONE)
+      val c = D.store (cacheOf 10) 0 ("x.com", D.typeA) (aRec ("x.com", 9))
+      val () = check "lookupRecords of a stored typed record"
+        (D.lookupRecords c 4 ("x.com", D.typeA) = SOME [aRR ("x.com", 1, 0w5)])
 
       val soa = Dns.SOA { mname = "ns.x.com", rname = "admin.x.com", serial = 0w1,
                           refresh = 0w2, retry = 0w3, expire = 0w4, minimum = 0w5 }
       val soaQ = { qname = "x.com", qtype = 6, qclass = 1 }
       val () = check "SOA answer is not dropped"
-        (D.extract (okResponse (soaQ,
+        (D.records (okResponse (soaQ,
            [{ name = "x.com", class = 1, ttl = 0w60, rdata = soa }])) 8
-         = [D.OtherRec { name = "x.com", ttl = 60, rdata = soa }])
+         = [{ name = "x.com", class = 1, ttl = 0w60, rdata = soa }])
     in
       ()
     end

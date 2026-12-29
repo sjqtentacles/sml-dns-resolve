@@ -12,14 +12,16 @@ Part of the `sjqtentacles` monorepo of SML libraries.
 
 - `DnsQuestion` — convenience builders for A/AAAA/MX/TXT/PTR queries.
 - `DnsAnswer` (via `extract`) — typed answer extraction from a decoded DNS
-  response, with CNAME chain following up to depth 8.
+  response, with CNAME chain following up to depth 8. `records` and
+  `lookupRecords` give the decoded records of any type, PTR and SOA included;
+  `ptrTarget` reads the name in a PTR record.
 - `DnsCache` — TTL-aware in-memory cache with LRU eviction. An answer expires
   after its smallest record TTL, or the cache's own `ttl` if that is sooner.
   `lookup` only reads; `fetch` also marks the entry as used. Built on
   `sml-lru`'s logical-clock `makeTtl`/`getAt`/`putAt` primitives.
 - `DnsResolver` — pure iterative stub: `resolve : cache -> int -> question ->
   Dns.message -> cache * rr list result`. Propagates NXDOMAIN, SERVFAIL,
-  Refused, and Truncated (TC bit) as typed errors, and answers `Err Mismatch`
+  Refused, and Truncated (TC bit) as typed errors, and answers `Err mismatch`
   to a message that is not a response to the question asked.
 
 ## Status

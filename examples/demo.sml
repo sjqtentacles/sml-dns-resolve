@@ -29,7 +29,6 @@ fun resultToString (DR.Ok rrs) = "Ok [" ^ rrsToString rrs ^ "]"
   | resultToString (DR.Err DR.ServFail) = "Err ServFail"
   | resultToString (DR.Err DR.Truncated) = "Err Truncated"
   | resultToString (DR.Err DR.Refused) = "Err Refused"
-  | resultToString (DR.Err DR.Mismatch) = "Err Mismatch"
   | resultToString (DR.Err (DR.Other n)) = "Err Other " ^ Int.toString n
 
 val () = print "DNS resolve demo\n"

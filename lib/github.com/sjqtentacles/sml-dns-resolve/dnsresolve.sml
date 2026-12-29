@@ -37,8 +37,6 @@ struct
     | MXRec   of { name : string, ttl : int, pref : int, exchange : string }
     | TXTRec  of { name : string, ttl : int, text : string list }
     | NSRec   of { name : string, ttl : int, ns : string }
-    | PtrRec  of { name : string, ttl : int, target : string }
-    | OtherRec of { name : string, ttl : int, rdata : Dns.rdata }
 
   (* Word32 -> int. A TTL with the top bit set counts as zero (RFC 2181 section
      8); every other one fits a 32-bit Int. *)
@@ -60,10 +58,6 @@ struct
           TXTRec { name = name, ttl = f ttl, text = text }
       | NSRec { name, ttl, ns } =>
           NSRec { name = name, ttl = f ttl, ns = ns }
-      | PtrRec { name, ttl, target } =>
-          PtrRec { name = name, ttl = f ttl, target = target }
-      | OtherRec { name, ttl, rdata } =>
-          OtherRec { name = name, ttl = f ttl, rdata = rdata }
 
   fun ttlOf r =
     case r of
@@ -73,51 +67,62 @@ struct
       | MXRec { ttl, ... } => ttl
       | TXTRec { ttl, ... } => ttl
       | NSRec { ttl, ... } => ttl
-      | PtrRec { ttl, ... } => ttl
-      | OtherRec { ttl, ... } => ttl
 
   (* The name that fills a PTR record's RDATA, or NONE if it holds anything
      else. sml-dns has already undone compression. *)
-  fun ptrTarget data =
-    let val (target, stop) = Dns.readName (data, 0)
-    in if stop = Word8Vector.length data then SOME target else NONE end
-    handle Dns.Dns _ => NONE
+  fun ptrTarget (record : Dns.rr) =
+    case #rdata record of
+        Dns.UNKNOWN { rtype = 12, data } =>
+          (let val (target, stop) = Dns.readName (data, 0)
+           in if stop = Word8Vector.length data then SOME target else NONE end
+           handle Dns.Dns _ => NONE)
+      | _ => NONE
 
-  (* Convert a Dns.rdata to a typed rr, given name and ttl. A type without a
-     constructor of its own becomes an OtherRec. *)
-  fun fromRdata (name, ttl, rdata) =
-    case rdata of
+  (* Convert a decoded record to a typed rr. NONE if its type has no
+     constructor. *)
+  fun fromRecord ({ name, ttl = wireTtl, rdata, ... } : Dns.rr) =
+    let val ttl = w32toInt wireTtl
+    in case rdata of
         Dns.A (a, b, c, d) =>
-          ARec { name = name, ttl = ttl, address = (a, b, c, d) }
+          SOME (ARec { name = name, ttl = ttl, address = (a, b, c, d) })
       | Dns.AAAA groups =>
-          AAAARec { name = name, ttl = ttl, address = groups }
+          SOME (AAAARec { name = name, ttl = ttl, address = groups })
       | Dns.CNAME target =>
-          CnameRec { name = name, ttl = ttl, target = target }
+          SOME (CnameRec { name = name, ttl = ttl, target = target })
       | Dns.MX { pref, exchange } =>
-          MXRec { name = name, ttl = ttl, pref = pref, exchange = exchange }
+          SOME (MXRec { name = name, ttl = ttl, pref = pref, exchange = exchange })
       | Dns.TXT strs =>
-          TXTRec { name = name, ttl = ttl, text = strs }
+          SOME (TXTRec { name = name, ttl = ttl, text = strs })
       | Dns.NS ns =>
-          NSRec { name = name, ttl = ttl, ns = ns }
-      | Dns.UNKNOWN { rtype = 12, data } =>
-          (case ptrTarget data of
-               SOME target => PtrRec { name = name, ttl = ttl, target = target }
-             | NONE => OtherRec { name = name, ttl = ttl, rdata = rdata })
-      | _ => OtherRec { name = name, ttl = ttl, rdata = rdata }
+          SOME (NSRec { name = name, ttl = ttl, ns = ns })
+      | _ => NONE
+    end
 
-  (* The form of a name used for matching: lowercase (RFC 4343) and without the
-     trailing dot of an absolute name. A dot after an odd number of backslashes
-     is escaped, so it belongs to the last label and stays. *)
-  fun canonName s =
+  (* The converse, in class IN. *)
+  fun toRecord r : Dns.rr =
     let
-      val n = String.size s
-      fun backslashes i =
-        if i >= 0 andalso String.sub (s, i) = #"\\"
-        then 1 + backslashes (i - 1) else 0
-      val rooted =
-        n > 0 andalso String.sub (s, n - 1) = #"."
-        andalso backslashes (n - 2) mod 2 = 0
-    in String.map Char.toLower (if rooted then String.substring (s, 0, n - 1) else s) end
+      val (name, rdata) =
+        case r of
+            ARec { name, address, ... } => (name, Dns.A address)
+          | AAAARec { name, address, ... } => (name, Dns.AAAA address)
+          | CnameRec { name, target, ... } => (name, Dns.CNAME target)
+          | MXRec { name, pref, exchange, ... } =>
+              (name, Dns.MX { pref = pref, exchange = exchange })
+          | TXTRec { name, text, ... } => (name, Dns.TXT text)
+          | NSRec { name, ns, ... } => (name, Dns.NS ns)
+    in
+      { name = name, class = classIN,
+        ttl = Word32.fromInt (Int.max (0, ttlOf r)), rdata = rdata }
+    end
+
+  (* The form of a name used for matching: its bytes on the wire, in lowercase
+     (RFC 4343). Those are the same for every spelling of a name: with a trailing
+     dot or not, `\046` or `\.`. (A length byte is at most 63, below every
+     letter.) A name that has no wire form is matched as text, marked by a byte no
+     wire form starts with. *)
+  fun canonName s =
+    String.map Char.toLower
+      (Byte.bytesToString (Dns.encodeName s) handle Dns.Dns _ => "\255" ^ s)
 
   (* ---- CNAME chain following ---- *)
 
@@ -125,7 +130,8 @@ struct
      question to the records of the type it asks for, over at most maxDepth
      hops. Returns those records (NOT the intermediate CNAMEs) and the TTLs of
      the CNAMEs followed. Records of a class other than the question's are not
-     answers to it and are ignored. *)
+     answers to it and are ignored; QCLASS 255 asks for any class (RFC 1035
+     section 3.2.5). *)
   fun answer (msg : Dns.message) maxDepth =
     let
       val { qname, qtype, qclass } : Dns.question =
@@ -138,7 +144,7 @@ struct
         in
           List.filter
             (fn (rr : Dns.rr) =>
-              #class rr = qclass andalso canonName (#name rr) = cnm)
+              (qclass = 255 orelse #class rr = qclass) andalso canonName (#name rr) = cnm)
             (#answers msg)
         end
 
@@ -162,16 +168,13 @@ struct
                 ([], (target, ttl) :: _) => follow target (depth + 1) (ttl :: ttls)
               | _ => (direct, ttls)
           end
-
-      val (rrs, ttls) = follow qname 0 []
     in
-      (List.map
-         (fn (rr : Dns.rr) => fromRdata (#name rr, w32toInt (#ttl rr), #rdata rr))
-         rrs,
-       ttls)
+      follow qname 0 []
     end
 
-  fun extract msg maxDepth = #1 (answer msg maxDepth)
+  fun records msg maxDepth = #1 (answer msg maxDepth)
+
+  fun extract msg maxDepth = List.mapPartial fromRecord (records msg maxDepth)
 
   (* ---- result ---- *)
 
@@ -180,20 +183,23 @@ struct
     | ServFail
     | Truncated
     | Refused
-    | Mismatch
     | Other of int
 
   datatype 'a result = Ok of 'a | Err of resolveError
 
+  (* no rcode is negative *)
+  val mismatch = Other ~1
+
   (* ---- cache ---- *)
 
   (* The cache stores, for each (canon-name, qtype) key, the typed rr list, the
-     time it was stored, and the smallest record TTL behind it (NONE if there was
+     records as decoded (which may be of a type rr lacks), the time it was stored, and the smallest record TTL behind it (NONE if there was
      no record). We use the vendored sml-lru with TTL, which knows only the one
      ttl of the cache; the record TTLs are checked here. The key is a pair
      encoded as a string "qtype\tname" for string-keyed comparison. *)
 
-  type entry = { storedAt : int, life : int option, rrs : rr list }
+  type entry = { storedAt : int, life : int option,
+                 rrs : rr list, records : Dns.rr list }
 
   datatype cache = Cache of
     { capacity : int,
@@ -215,37 +221,51 @@ struct
   fun makeCache { capacity, ttl } =
     Cache { capacity = capacity, ttl = ttl, inner = emptyInner (capacity, ttl) }
 
-  fun fetch (cache as Cache { capacity, ttl, inner }) now (name, qtype) =
+  (* The live entry for a key, its age, and the cache with it marked as used. *)
+  fun find (Cache { capacity, ttl, inner }) now (name, qtype) =
     case Lru.getAt inner now (keyOf (name, qtype)) of
-        (NONE, _) => (NONE, cache)
+        (NONE, _) => NONE
       | (SOME e, inner') =>
-          if not (alive now e) then (NONE, cache)
-          else
-            let val age = Int.max (0, now - #storedAt e)
-            in
-              (SOME (List.map (mapTtl (fn t => t - age)) (#rrs e)),
-               Cache { capacity = capacity, ttl = ttl, inner = inner' })
-            end
+          if not (alive now e) then NONE
+          else SOME (e, Int.max (0, now - #storedAt e),
+                     Cache { capacity = capacity, ttl = ttl, inner = inner' })
+
+  fun fetch cache now key =
+    case find cache now key of
+        NONE => (NONE, cache)
+      | SOME (e, age, cache') =>
+          (SOME (List.map (mapTtl (fn t => t - age)) (#rrs e)), cache')
 
   fun lookup cache now key = #1 (fetch cache now key)
 
-  (* `store` for an answer that also rests on records with the TTLs in `ttls`.
-     sml-lru would keep the newest entry even at capacity 0. *)
-  fun storeWith ttls (cache as Cache { capacity, ttl, inner }) now (name, qtype) rrs =
+  fun lookupRecords cache now key =
+    Option.map
+      (fn (e, age, _) =>
+        List.map
+          (fn ({ name, class, ttl, rdata } : Dns.rr) =>
+            { name = name, class = class,
+              ttl = Word32.fromInt (w32toInt ttl - age), rdata = rdata })
+          (#records e))
+      (find cache now key)
+
+  (* Store an answer given as decoded records and as typed ones, where `ttls` are
+     those of the first and of the CNAMEs that led to them. sml-lru would keep the newest entry even at capacity 0. *)
+  fun storeWith (ttls, records, rrs) (cache as Cache { capacity, ttl, inner }) now (name, qtype) =
     if capacity < 1 then cache
     else
       let
         val life =
-          case List.map ttlOf rrs @ ttls of
+          case ttls of
               [] => NONE
             | t :: ts => SOME (List.foldl Int.min t ts)
-        val entry = { storedAt = now, life = life, rrs = rrs }
+        val entry = { storedAt = now, life = life, rrs = rrs, records = records }
       in
         Cache { capacity = capacity, ttl = ttl,
                 inner = Lru.putAt inner now (keyOf (name, qtype)) entry }
       end
 
-  fun store cache = storeWith [] cache
+  fun store cache now key rrs =
+    storeWith (List.map ttlOf rrs, List.map toRecord rrs, rrs) cache now key
 
   fun expire (Cache { capacity, ttl, inner }) now =
     let
@@ -289,19 +309,21 @@ struct
       val header = #header msg
     in
       if not (answers question msg) then
-        (cache, Err Mismatch)
+        (cache, Err mismatch)
       else if #tc header then
         (cache, Err Truncated)
       else
         (case #rcode header of
              0 =>
                let
-                 val (rrs, ttls) = answer msg maxCnameDepth
+                 val (records, ttls) = answer msg maxCnameDepth
+                 val rrs = List.mapPartial fromRecord records
+                 val ttls = List.map (w32toInt o #ttl) records @ ttls
                  (* cache keys have no class: they stand for class IN *)
                  val cache' =
                    if #qclass question = classIN
-                   then storeWith ttls cache now
-                          (#qname question, #qtype question) rrs
+                   then storeWith (ttls, records, rrs) cache now
+                          (#qname question, #qtype question)
                    else cache
                in
                  (cache', Ok rrs)
