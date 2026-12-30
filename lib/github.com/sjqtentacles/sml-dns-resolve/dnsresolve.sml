@@ -38,16 +38,51 @@ struct
     | TXTRec  of { name : string, ttl : int, text : string list }
     | NSRec   of { name : string, ttl : int, ns : string }
 
-  (* Word32 -> int (logical TTL; DNS TTLs are unsigned 32-bit but we take the
-     low 31 bits to fit SML's default Int. For the resolver's cache we clamp
-     to a reasonable positive value.) *)
+  (* Word32 -> int. A TTL with the top bit set counts as zero (RFC 2181 section
+     8); every other one fits a 32-bit Int. *)
   fun w32toInt (w : Word32.word) : int =
-    Word32.toInt (Word32.andb (w, 0wx7FFFFFFF))
+    if Word32.andb (w, 0wx80000000) <> 0w0 then 0 else Word32.toInt w
 
-  (* Convert a Dns.rdata to a typed rr, given name and ttl. NONE if the rdata
-     type is not one we expose. *)
-  fun fromRdata (name, ttl, rdata) =
-    case rdata of
+  (* The record with f applied to its ttl. *)
+  fun mapTtl f r =
+    case r of
+        ARec { name, ttl, address } =>
+          ARec { name = name, ttl = f ttl, address = address }
+      | AAAARec { name, ttl, address } =>
+          AAAARec { name = name, ttl = f ttl, address = address }
+      | CnameRec { name, ttl, target } =>
+          CnameRec { name = name, ttl = f ttl, target = target }
+      | MXRec { name, ttl, pref, exchange } =>
+          MXRec { name = name, ttl = f ttl, pref = pref, exchange = exchange }
+      | TXTRec { name, ttl, text } =>
+          TXTRec { name = name, ttl = f ttl, text = text }
+      | NSRec { name, ttl, ns } =>
+          NSRec { name = name, ttl = f ttl, ns = ns }
+
+  fun ttlOf r =
+    case r of
+        ARec { ttl, ... } => ttl
+      | AAAARec { ttl, ... } => ttl
+      | CnameRec { ttl, ... } => ttl
+      | MXRec { ttl, ... } => ttl
+      | TXTRec { ttl, ... } => ttl
+      | NSRec { ttl, ... } => ttl
+
+  (* The name that fills a PTR record's RDATA, or NONE if it holds anything
+     else. sml-dns has already undone compression. *)
+  fun ptrTarget (record : Dns.rr) =
+    case #rdata record of
+        Dns.UNKNOWN { rtype = 12, data } =>
+          (let val (target, stop) = Dns.readName (data, 0)
+           in if stop = Word8Vector.length data then SOME target else NONE end
+           handle Dns.Dns _ => NONE)
+      | _ => NONE
+
+  (* Convert a decoded record to a typed rr. NONE if its type has no
+     constructor. *)
+  fun fromRecord ({ name, ttl = wireTtl, rdata, ... } : Dns.rr) =
+    let val ttl = w32toInt wireTtl
+    in case rdata of
         Dns.A (a, b, c, d) =>
           SOME (ARec { name = name, ttl = ttl, address = (a, b, c, d) })
       | Dns.AAAA groups =>
@@ -61,73 +96,85 @@ struct
       | Dns.NS ns =>
           SOME (NSRec { name = name, ttl = ttl, ns = ns })
       | _ => NONE
+    end
 
-  (* Lowercase a name for case-insensitive matching (RFC 4343). *)
-  fun canonName s = String.map Char.toLower s
+  (* The converse, in class IN. *)
+  fun toRecord r : Dns.rr =
+    let
+      val (name, rdata) =
+        case r of
+            ARec { name, address, ... } => (name, Dns.A address)
+          | AAAARec { name, address, ... } => (name, Dns.AAAA address)
+          | CnameRec { name, target, ... } => (name, Dns.CNAME target)
+          | MXRec { name, pref, exchange, ... } =>
+              (name, Dns.MX { pref = pref, exchange = exchange })
+          | TXTRec { name, text, ... } => (name, Dns.TXT text)
+          | NSRec { name, ns, ... } => (name, Dns.NS ns)
+    in
+      { name = name, class = classIN,
+        ttl = Word32.fromInt (Int.max (0, ttlOf r)), rdata = rdata }
+    end
+
+  (* The form of a name used for matching: its bytes on the wire, in lowercase
+     (RFC 4343). Those are the same for every spelling of a name: with a trailing
+     dot or not, `\046` or `\.`. (A length byte is at most 63, below every
+     letter.) A name that has no wire form is matched as text, marked by a byte no
+     wire form starts with. *)
+  fun canonName s =
+    String.map Char.toLower
+      (Byte.bytesToString (Dns.encodeName s) handle Dns.Dns _ => "\255" ^ s)
 
   (* ---- CNAME chain following ---- *)
 
-  (* Given a decoded message, the original query name, and the desired qtype,
-     walk CNAME chains in the answer section to find records of the desired
-     type. Returns the matched records (NOT including intermediate CNAMEs).
-
-     Algorithm: start with the query name. Scan the answer section for records
-     whose name matches the current name. If any are of the desired qtype,
-     collect them. If any are CNAMEs, follow the CNAME target and repeat, up
-     to maxDepth hops. *)
-  fun extract (msg : Dns.message) maxDepth =
+  (* Walk the CNAME chain in the answer section from the name in the message's
+     question to the records of the type it asks for, over at most maxDepth
+     hops. Returns those records (NOT the intermediate CNAMEs) and the TTLs of
+     the CNAMEs followed. Records of a class other than the question's are not
+     answers to it and are ignored; QCLASS 255 asks for any class (RFC 1035
+     section 3.2.5). *)
+  fun answer (msg : Dns.message) maxDepth =
     let
-      val answers = #answers msg
-      (* Index answers by canonical name for quick lookup. *)
+      val { qname, qtype, qclass } : Dns.question =
+        case #questions msg of
+            [] => q (typeA, "")
+          | question :: _ => question
+
       fun rrsForName nm =
         let val cnm = canonName nm
-        in List.filter (fn (rr : Dns.rr) => canonName (#name rr) = cnm) answers
+        in
+          List.filter
+            (fn (rr : Dns.rr) =>
+              (qclass = 255 orelse #class rr = qclass) andalso canonName (#name rr) = cnm)
+            (#answers msg)
         end
 
-      fun follow currentName depth acc =
-        if depth > maxDepth then acc
+      fun follow currentName depth ttls =
+        if depth > maxDepth then ([], ttls)
         else
           let
             val matching = rrsForName currentName
-            (* Split into desired-type records and CNAME records. *)
-            fun isDesired (rr : Dns.rr) =
-              case #rdata rr of
-                  Dns.A _ => typeA = typeA (* placeholder; replaced below *)
-                | _ => false
-            (* Determine desired qtype from the question. *)
-            val desiredQtype =
-              case #questions msg of
-                  [] => typeA
-                | ({ qtype, ... } : Dns.question) :: _ => qtype
-            fun ofType (rr : Dns.rr) =
-              Dns.rtypeOf (#rdata rr) = desiredQtype
-            val direct = List.filter ofType matching
-            val cnames = List.filter
-              (fn (rr : Dns.rr) =>
-                case #rdata rr of Dns.CNAME _ => true | _ => false)
-              matching
+            val direct =
+              List.filter
+                (fn (rr : Dns.rr) => Dns.rtypeOf (#rdata rr) = qtype) matching
+            val cnames =
+              List.mapPartial
+                (fn (rr : Dns.rr) =>
+                  case #rdata rr of
+                      Dns.CNAME target => SOME (target, w32toInt (#ttl rr))
+                    | _ => NONE)
+                matching
           in
             case (direct, cnames) of
-                ([], []) => acc
-              | (_, []) => acc @ direct
-              | ([], (c :: _)) =>
-                  (case #rdata c of
-                       Dns.CNAME target =>
-                         follow target (depth + 1) (acc @ direct)
-                     | _ => acc @ direct)
-              | _ => acc @ direct
+                ([], (target, ttl) :: _) => follow target (depth + 1) (ttl :: ttls)
+              | _ => (direct, ttls)
           end
-
-      val startName =
-        case #questions msg of
-            [] => ""
-          | ({ qname, ... } : Dns.question) :: _ => qname
     in
-      List.mapPartial
-        (fn (rr : Dns.rr) =>
-          fromRdata (#name rr, w32toInt (#ttl rr), #rdata rr))
-        (follow startName 0 [])
+      follow qname 0 []
     end
+
+  fun records msg maxDepth = #1 (answer msg maxDepth)
+
+  fun extract msg maxDepth = List.mapPartial fromRecord (records msg maxDepth)
 
   (* ---- result ---- *)
 
@@ -140,39 +187,107 @@ struct
 
   datatype 'a result = Ok of 'a | Err of resolveError
 
+  (* no rcode is negative *)
+  val mismatch = Other ~1
+
   (* ---- cache ---- *)
 
-  (* The cache stores, for each (canon-name, qtype) key, the typed rr list.
-     We use the vendored sml-lru with TTL. The key is a pair encoded as a
-     string "qtype\tname" for string-keyed comparison. *)
+  (* The cache stores, for each (canon-name, qtype) key, the typed rr list, the
+     records as decoded (which may be of a type rr lacks), the time it was stored, and the smallest record TTL behind it (NONE if there was
+     no record). We use the vendored sml-lru with TTL, which knows only the one
+     ttl of the cache; the record TTLs are checked here. The key is a pair
+     encoded as a string "qtype\tname" for string-keyed comparison. *)
+
+  type entry = { storedAt : int, life : int option,
+                 rrs : rr list, records : Dns.rr list }
 
   datatype cache = Cache of
     { capacity : int,
       ttl : int,
-      inner : (string, rr list) Lru.cache }
+      inner : (string, entry) Lru.cache }
+
+  fun alive now ({ storedAt, life, ... } : entry) =
+    case life of
+        NONE => true
+      | SOME l => now - storedAt <= l
 
   fun keyOf (name, qtype) =
     Int.toString qtype ^ "\t" ^ canonName name
 
+  fun emptyInner (capacity, ttl) : (string, entry) Lru.cache =
+    Lru.makeTtl { capacity = capacity, policy = Lru.LRU, ttl = ttl,
+                  eq = (fn (a, b) => a = b) }
+
+  (* sml-lru raises Domain for a negative capacity or ttl; here both mean a cache
+     that stores nothing, which is one of capacity 0. *)
   fun makeCache { capacity, ttl } =
-    Cache { capacity = capacity, ttl = ttl,
-            inner = Lru.makeTtl
-              { capacity = capacity, policy = Lru.LRU, ttl = ttl,
-                eq = (fn (a, b) => a = b) } }
+    let
+      val capacity = if ttl < 0 then 0 else Int.max (0, capacity)
+      val ttl = Int.max (0, ttl)
+    in
+      Cache { capacity = capacity, ttl = ttl, inner = emptyInner (capacity, ttl) }
+    end
 
-  fun lookup (Cache { inner, ... }) now (name, qtype) =
-    let val (v, _) = Lru.getAt inner now (keyOf (name, qtype))
-    in v end
+  (* The live entry for a key, its age, and the cache with it marked as used. *)
+  fun find (Cache { capacity, ttl, inner }) now (name, qtype) =
+    case Lru.getAt inner now (keyOf (name, qtype)) of
+        (NONE, _) => NONE
+      | (SOME e, inner') =>
+          if not (alive now e) then NONE
+          else SOME (e, Int.max (0, now - #storedAt e),
+                     Cache { capacity = capacity, ttl = ttl, inner = inner' })
 
-  fun store (Cache { capacity, ttl, inner }) now (name, qtype) rrs =
-    Cache { capacity = capacity, ttl = ttl,
-            inner = Lru.putAt inner now (keyOf (name, qtype)) rrs }
+  fun fetch cache now key =
+    case find cache now key of
+        NONE => (NONE, cache)
+      | SOME (e, age, cache') =>
+          (SOME (List.map (mapTtl (fn t => t - age)) (#rrs e)), cache')
+
+  fun lookup cache now key = #1 (fetch cache now key)
+
+  fun lookupRecords cache now key =
+    Option.map
+      (fn (e, age, _) =>
+        List.map
+          (fn ({ name, class, ttl, rdata } : Dns.rr) =>
+            { name = name, class = class,
+              ttl = Word32.fromInt (w32toInt ttl - age), rdata = rdata })
+          (#records e))
+      (find cache now key)
+
+  (* Store an answer given as decoded records and as typed ones, where `ttls` are
+     those of the first and of the CNAMEs that led to them. *)
+  fun storeWith (ttls, records, rrs) (cache as Cache { capacity, ttl, inner }) now (name, qtype) =
+    if capacity < 1 then cache
+    else
+      let
+        val life =
+          case ttls of
+              [] => NONE
+            | t :: ts => SOME (List.foldl Int.min t ts)
+        val entry = { storedAt = now, life = life, rrs = rrs, records = records }
+      in
+        Cache { capacity = capacity, ttl = ttl,
+                inner = Lru.putAt inner now (keyOf (name, qtype)) entry }
+      end
+
+  fun store cache now key rrs =
+    storeWith (List.map ttlOf rrs, List.map toRecord rrs, rrs) cache now key
 
   fun expire (Cache { capacity, ttl, inner }) now =
     let
-      val _ = Lru.getAt inner now ""  (* no-op purge; harmless miss *)
+      (* any access at `now` drops the entries older than ttl *)
+      val (_, inner') = Lru.getAt inner now ""
+      (* sml-lru cannot remove a key, so put the live entries, least recently
+         used first, into a new cache *)
+      val inner'' =
+        List.foldl
+          (fn ((k, e : entry), c) =>
+            if alive now e then Lru.putAt c (#storedAt e) k e else c)
+          (emptyInner (capacity, ttl)) (Lru.toList inner')
     in
-      (Cache { capacity = capacity, ttl = ttl, inner = inner }, 0)
+      (Cache { capacity = capacity, ttl = ttl, inner = inner'' },
+       Lru.size inner - Lru.size inner'')
     end
 
   fun size (Cache { inner, ... }) = Lru.size inner
@@ -181,19 +296,42 @@ struct
 
   val maxCnameDepth = 8
 
+  (* Is this message a response to that question? An error or truncated response
+     may leave the question out; there is nothing in it to mistake for an answer
+     to another one. *)
+  fun answers ({ qname, qtype, qclass } : question) (msg : Dns.message) =
+    #qr (#header msg)
+    andalso
+      (case #questions msg of
+           [asked] =>
+             #qtype asked = qtype andalso #qclass asked = qclass
+             andalso canonName (#qname asked) = canonName qname
+         | [] =>
+             #tc (#header msg)
+             orelse (#rcode (#header msg) <> 0 andalso #rcode (#header msg) <> 3)
+         | _ => false)
+
   fun resolve (cache : cache) now (question : question) (msg : Dns.message) =
     let
       val header = #header msg
     in
-      if #tc header then
+      if not (answers question msg) then
+        (cache, Err mismatch)
+      else if #tc header then
         (cache, Err Truncated)
       else
         (case #rcode header of
              0 =>
                let
-                 val rrs = extract msg maxCnameDepth
-                 val cache' = store cache now
-                   (#qname question, #qtype question) rrs
+                 val (records, ttls) = answer msg maxCnameDepth
+                 val rrs = List.mapPartial fromRecord records
+                 val ttls = List.map (w32toInt o #ttl) records @ ttls
+                 (* cache keys have no class: they stand for class IN *)
+                 val cache' =
+                   if #qclass question = classIN
+                   then storeWith (ttls, records, rrs) cache now
+                          (#qname question, #qtype question)
+                   else cache
                in
                  (cache', Ok rrs)
                end
